@@ -1,5 +1,7 @@
 # nparACT 0.10
 
-* Added a `NEWS.md` file to track changes to the package.
-
-* Updated all character to date conversions to use lubridate.
+* Rewrote the core computation and batch file-processing engine in native C (`src/nparact.c`) with multithreaded worker pools (`pthread` / Win32 threads), fused single-pass binning, extended-precision `O(1440)` prefix-sum sliding windows, and `O(1)` start-timestamp extraction.
+* Removed runtime package dependencies (`data.table`, `lubridate`, `rlang`, `stringr`); `nparACT` now installs and runs with zero external `Imports` (`ggplot2` remains optional in `Suggests` when `plot = TRUE`).
+* Fixed CRAN v0.8's off-by-one `NA` padding quirk in `IS` (and 1-minute epoch `minaverage`) that accidentally dropped the final hour when recording duration was an exact multiple of 24 hours (pass `legacy_cran = TRUE` to reproduce CRAN v0.8 numbers).
+* Fixed 3-column (`date`, `time`, `activity`) handling, R >= 4.3 midnight (`00:00:00`) timestamp formatting, `cutoff` filtering, and `plot = TRUE` alignment bugs.
+* Added `threads` argument (defaulting to `getOption("nparACT.threads", 0L)`, auto-detecting CPU cores) to `nparACT_base_loop()` and `nparACT_flex_loop()`.

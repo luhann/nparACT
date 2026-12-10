@@ -1,4 +1,5 @@
-.lintr
-.gitignore
+^\.lintr$
+^\.gitignore$
+^air\.toml$
 ^cran-comments\.md$
 ^revdep$

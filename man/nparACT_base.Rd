@@ -10,38 +10,44 @@ nparACT_base(
   cutoff = 1,
   plot = FALSE,
   fulldays = TRUE,
-  quiet = FALSE
+  quiet = FALSE,
+  legacy_cran = FALSE
 )
 }
 \arguments{
-\item{data}{Data.frame containing the actigraphy data. Actigraphy files must contain
-a first column with a date/time vector, which must be of form YYYY-MM-DD
-HH:MM:SS or YYYY/MM/DD HH:MM:SS, i.e. in an unambiguous date format and a
-second column with actigraphy values.}
+\item{data}{A \code{data.frame} (or matrix) containing actigraphy data: either two
+columns (\code{datetime}, \code{activity}) where \code{datetime} is \code{POSIXt}, \code{Date}, or
+\code{YYYY-MM-DD HH:MM:SS} / \code{YYYY/MM/DD HH:MM:SS}, or three columns (\code{date},
+\code{time}, \code{activity}).}
 
 \item{SR}{Sampling rate in Hz.}
 
-\item{cutoff}{Can be used to define a cutoff for actigraphy data. Default value is 1, i.e. all
-values are taken into account.}
+\item{cutoff}{Threshold below which actigraphy values are set to \code{0}. Default
+is \code{1}.}
 
-\item{plot}{If TRUE plots are produced. Default is TRUE.}
+\item{plot}{Logical; if \code{TRUE}, plots are produced (requires \code{ggplot2}).
+Default is \code{FALSE}.}
 
-\item{fulldays}{If TRUE only data from multiples of 24 hours (i.e. full days) are included while
-the rest of the data are discarded. Default is TRUE.}
+\item{fulldays}{Logical; if \code{TRUE}, only complete multiples of 24 hours are
+included and trailing partial-day samples are discarded. Default is \code{TRUE}.}
 
-\item{quiet}{If TRUE will supress all warnings.}
+\item{quiet}{Logical; retained for backward compatibility. Default is \code{FALSE}.}
+
+\item{legacy_cran}{Logical; if \code{TRUE}, reproduces CRAN v0.8's off-by-one \code{NA}
+padding quirk that drops the final hour when data length is an exact
+multiple of 24 hours. Default is \code{FALSE}.}
 }
 \value{
-Data frame containing IS, IV and RA values. Besides this, L5 and M10 values are given along with
-the respective start times.
+A one-row \code{data.frame} with columns \code{IS}, \code{IV}, \code{RA}, \code{L5},
+\code{L5_starttime}, \code{M10}, and \code{M10_starttime}.
 }
 \description{
-Function returns IS, IV, RA, L5, M10 as well as L5 and M10 start times for single actigraphy files.
-The function also returns a classic dual day plot for the data, a plot of minutewise averages across
-24 hours as well as a plot for hourly averages across 24 hours.
+Computes interdaily stability (IS), intradaily variability (IV), relative
+amplitude (RA), L5, and M10 (with L5 and M10 start times) for a single
+actigraphy dataset. Optionally produces a dual-day hourly plot, a 24-hour
+minute-wise average plot, and a 24-hour hourly average plot.
 }
 \examples{
-# example function nparACT
 data(sleepstudy)
-r <- nparACT_base(sleepstudy, SR = 4/60)
+r <- nparACT_base(sleepstudy, SR = 4 / 60)
 }

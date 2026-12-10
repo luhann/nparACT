@@ -23,8 +23,25 @@ You can install the CRAN version of nparACT like so:
 install.packages("nparACT")
 ```
 
-You can install the development version of nparACT like so:
+You can install the C-engine version of nparACT like so:
 
 ``` r
-remotes::install_github("ChristineBlume/nparACT")
+# Using pak:
+pak::pak("luhann/nparACT@c-engine")
+
+# Or using remotes:
+remotes::install_github("luhann/nparACT@c-engine")
 ```
+
+## Benchmark
+
+Benchmarked against CRAN `nparACT` (`v0.9.1`) using the bundled `sleepstudy` dataset (11,520 rows per file, 2 days at 15-second epochs, `SR = 4/60`, `plot = FALSE`) on an Intel Core i7-8700 (6 cores / 12 threads, Linux):
+
+| Workload | CRAN | C-engine (1 thread) | C-engine (12 threads) | Speedup (12T) |
+| :--- | ---: | ---: | ---: | ---: |
+| Single dataset in memory (`nparACT_base`) | ~220 ms | 0.042 ms | — | ~5,200x |
+| 1,000 CSV files (`nparACT_base_loop`, 256 MB) | 224 s | 0.29 s | 0.050 s | ~4,500x |
+| 1,000 TXT files (`nparACT_base_loop`, 279 MB) | 233 s | 0.29 s | 0.046 s | ~5,000x |
+| 1,000,000 CSV files (262 GB, extrapolated)\* | ~70 hrs | ~4.8 min | ~50 s – 2 min | ~2,100–5,000x |
+
+*\*CRAN 1M-file estimate includes its quadratic `data.frame` row-assignment overhead; C-engine 12-thread range spans warm RAM cache (~50 s) to NVMe SSD throughput (~2 min) using ~200 MB peak RAM.*

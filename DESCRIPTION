@@ -6,12 +6,12 @@ Authors@R: c(
     person("Christine", "Blume", , "christine.blume@sbg.ac.at", role = c("aut", "cre", "cph")),
     person("Nayantara", "Santhi", , "n.santhi@surrey.ac.uk", role = "aut"),
     person("Manuel", "Schabus", , "manuel.schabus@sbg.ac.at", role = "aut"),
-    person("Luke", "Hannan", , "patrick.hannan@uct.ac.za", role = "aut")
+    person("Luke", "Hannan", , "luke.hannan@uct.ac.za", role = "aut")
   )
 Description: Computes interdaily stability (IS), intradaily variability
     (IV) & the relative amplitude (RA) from actigraphy data as described
-    in Blume et al. (2016) <doi: 10.1016/j.mex.2016.05.006> and van
-    Someren et al. (1999) <doi: 10.3109/07420529908998724>. Additionally,
+    in Blume et al. (2016) <doi:10.1016/j.mex.2016.05.006> and van
+    Someren et al. (1999) <doi:10.3109/07420529908998724>. Additionally,
     it also computes L5 (i.e. the 5 hours with lowest average actigraphy
     amplitude) and M10 (the 10 hours with highest average amplitude) as
     well as the respective start times. The flex versions will also
@@ -28,11 +28,6 @@ URL: https://github.com/ChristineBlume/nparACT
 License: GPL-2
 Depends:
     R (>= 3.5.0)
-Imports:
-    data.table,
-    lubridate,
-    rlang,
-    stringr
 Suggests:
     ggplot2
 Encoding: UTF-8

@@ -11,48 +11,58 @@ nparACT_flex_loop(
   minutes,
   plot = FALSE,
   fulldays = TRUE,
-  quiet = FALSE
+  quiet = FALSE,
+  threads = getOption("nparACT.threads", 0L),
+  legacy_cran = FALSE
 )
 }
 \arguments{
-\item{path}{Character string containing path to location of actigraphy files. Actigraphy files
-must contain a first column with a date/time vector, which must be of form
-YYYY-MM-DD HH:MM:SS or YYYY/MM/DD HH:MM:SS, i.e. in an unambiguous date
-format and a second column with numeric actigraphy values. Input files can
-either be text or comma separated value files.}
+\item{path}{Character string giving the directory containing actigraphy files
+(CSV, TSV, semicolon-delimited, or whitespace-delimited text files with two
+or three columns and no header row).}
 
 \item{SR}{Sampling rate in Hz.}
 
-\item{cutoff}{Can be used to define a cutoff for actigraphy data. Default value is 1, i.e. all
-values are taken into account.}
+\item{cutoff}{Threshold below which actigraphy values are set to \code{0}. Default
+is \code{1}.}
 
-\item{minutes}{Number of minutes for which the Lflex value should be computed.}
+\item{minutes}{Number of minutes (\code{1} to \code{1440}) for which \code{Lflex} is
+computed.}
 
-\item{plot}{If TRUE plots are produced. Default is TRUE.}
+\item{plot}{Logical; if \code{TRUE}, a grand-average hourly plot is produced
+(requires \code{ggplot2}). Default is \code{FALSE}.}
 
-\item{fulldays}{If TRUE only data from multiples of 24 hours (i.e. full days) are included while
-the rest of the data are discarded. Default is TRUE.}
+\item{fulldays}{Logical; if \code{TRUE}, only complete multiples of 24 hours are
+included and trailing partial-day samples are discarded. Default is \code{TRUE}.}
 
-\item{quiet}{If TRUE will supress all warnings.}
+\item{quiet}{Logical; retained for backward compatibility. Default is \code{FALSE}.}
+
+\item{threads}{Integer number of C worker threads to use. \code{0} (or \code{NULL},
+default \code{getOption("nparACT.threads", 0L)}) automatically uses all
+available CPU cores.}
+
+\item{legacy_cran}{Logical; if \code{TRUE}, reproduces CRAN v0.8's off-by-one \code{NA}
+padding quirk that drops the final hour when data length is an exact
+multiple of 24 hours. Default is \code{FALSE}.}
 }
 \value{
-Data frame containing IS, IV and RA values. Besides this, L5, M10 and Lflex (for the number of
-minutes specified) values are given along with the respective start time.
+A \code{data.frame} with one row per file and columns \code{IS}, \code{IV}, \code{RA},
+\code{L5}, \code{L5_starttime}, \code{M10}, \code{M10_starttime}, \code{Lflex}, and
+\code{Lflex_starttime}.
 }
 \description{
-Function returns IS, IV, RA, L5, M10 as well as L5 and M10 start times for multiple actigraphy files.
-Additionally, it also returns the L value (Lflex) and the start time for a specified number of minutes.
-The function also returns a classic dual day plot for the data, a plot of minutewise averages across
-24 hours as well as a plot for hourly averages across 24 hours.
+Computes interdaily stability (IS), intradaily variability (IV), relative
+amplitude (RA), L5, M10, and \code{Lflex} (the lowest-activity window of a
+user-specified duration in minutes) along with their start times across a
+directory of actigraphy files in parallel using native C worker threads.
+Optionally produces a 24-hour grand-average hourly plot.
 }
 \examples{
-# example function nparACT_flex_loop
 data(sleepstudy)
-name <- "sleepstudy_example"
-newdir <- file.path(tempdir(),name)
+newdir <- file.path(tempdir(), "sleepstudy_flex_example")
 dir.create(newdir, showWarnings = FALSE)
-olddir <- setwd(newdir)
-write.table(sleepstudy, file = "sleepstudy.txt", row.names=FALSE, col.names = FALSE)
-r <- nparACT_flex_loop(newdir, SR = 4/60, minutes = 435)
-setwd(olddir)
+write.table(sleepstudy, file = file.path(newdir, "sleepstudy.txt"),
+            row.names = FALSE, col.names = FALSE)
+r <- nparACT_flex_loop(newdir, SR = 4 / 60, minutes = 435, threads = 1L)
+unlink(newdir, recursive = TRUE)
 }
