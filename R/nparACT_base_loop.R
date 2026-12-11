@@ -22,8 +22,12 @@
 #' @param legacy_cran Logical; if `TRUE`, reproduces CRAN v0.8's off-by-one `NA`
 #'   padding quirk that drops the final hour when data length is an exact
 #'   multiple of 24 hours. Default is `FALSE`.
-#' @return A `data.frame` with one row per file and columns `IS`, `IV`, `RA`,
-#'   `L5`, `L5_starttime`, `M10`, and `M10_starttime`.
+#' @param filenames Logical; if `TRUE` (default), prepends a `file` column with
+#'   each file's basename so rows are unambiguously labeled regardless of locale
+#'   collation. Set to `FALSE` to omit the `file` column.
+#' @return A `data.frame` with one row per file and columns (`file` when
+#'   `filenames = TRUE`), `IS`, `IV`, `RA`, `L5`, `L5_starttime`, `M10`, and
+#'   `M10_starttime`.
 #' @examples
 #' data(sleepstudy)
 #' newdir <- file.path(tempdir(), "sleepstudy_base_example")
@@ -41,7 +45,8 @@ nparACT_base_loop <- function(
     fulldays = TRUE,
     quiet = FALSE,
     threads = getOption("nparACT.threads", 0L),
-    legacy_cran = FALSE) {
+    legacy_cran = FALSE,
+    filenames = TRUE) {
   nparact_loop_impl(
     path = path,
     SR = SR,
@@ -51,6 +56,7 @@ nparACT_base_loop <- function(
     has_flex = FALSE,
     minutes = 0L,
     threads = threads,
-    legacy_cran = legacy_cran
+    legacy_cran = legacy_cran,
+    filenames = filenames
   )
 }

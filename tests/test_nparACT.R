@@ -140,17 +140,68 @@ dir.create(file.path(td, "nested_subdir"), showWarnings = FALSE)
 res_1t <- nparACT_base_loop(td, SR = 4 / 60, threads = 1L)
 res_4t <- nparACT_base_loop(td, SR = 4 / 60, threads = 4L)
 assert_eq(res_1t, res_4t, "1-thread vs 4-thread loop determinism")
-stopifnot(nrow(res_1t) == 6L)
+stopifnot(nrow(res_1t) == 6L, ncol(res_1t) == 8L)
+expected_files <- c(
+  "01_quoted_space.txt", "02_unquoted_3tok.txt", "03_comma_crlf.csv",
+  "04_three_col.csv", "05_tab.tsv", "06_semicolon.csv"
+)
+assert_eq(res_1t$file, expected_files, "default filenames = TRUE column")
 for (i in 1:6) {
-  assert_eq(res_1t[i, ], expected_fixed, paste("loop format row", i))
+  assert_eq(res_1t[i, -1], expected_fixed, paste("loop format row", i))
 }
 
+# filenames = FALSE restores classic 7-column / 9-column output
+res_nofiles <- nparACT_base_loop(td, SR = 4 / 60, threads = 4L, filenames = FALSE)
+stopifnot(nrow(res_nofiles) == 6L, ncol(res_nofiles) == 7L)
+assert_eq(res_nofiles, res_4t[, -1], "filenames = FALSE matches metric columns")
+
 res_flex_4t <- nparACT_flex_loop(td, SR = 4 / 60, minutes = 435, threads = 4L)
-stopifnot(nrow(res_flex_4t) == 6L)
+stopifnot(nrow(res_flex_4t) == 6L, ncol(res_flex_4t) == 10L)
+assert_eq(res_flex_4t$file, expected_files, "flex_loop filenames column")
 for (i in 1:6) {
-  assert_eq(res_flex_4t[i, ], rf_435, paste("flex_loop format row", i))
+  assert_eq(res_flex_4t[i, -1], rf_435, paste("flex_loop format row", i))
 }
+res_flex_nofiles <- nparACT_flex_loop(td, SR = 4 / 60, minutes = 435, threads = 2L, filenames = FALSE)
+stopifnot(ncol(res_flex_nofiles) == 9L)
+assert_eq(res_flex_nofiles, res_flex_4t[, -1], "flex_loop filenames = FALSE")
 unlink(td, recursive = TRUE)
+
+# 7b. Mixed-case/underscore filenames with distinct data + non-:00 seconds cache + per-worker GA reduction
+td2 <- file.path(tempdir(), "nparact_collate_and_cache_dir")
+unlink(td2, recursive = TRUE)
+dir.create(td2, recursive = TRUE)
+
+t_sec17 <- format(seq(as.POSIXct("2020-06-01 00:00:17", tz = "UTC"), by = 60, length.out = 2880),
+                  "%Y-%m-%d %H:%M:%S")
+tricky_names <- c("Subj_B.csv", "Subj_a.csv", "a_2.csv", "aa.csv")
+for (idx in seq_along(tricky_names)) {
+  act_v <- rep(day1_act * idx, 2)
+  writeLines(paste0(t_sec17, ",", act_v), file.path(td2, tricky_names[idx]))
+}
+# Add 130 additional files to trigger the >= 128 86,400-second CHARSXP cache
+for (k in 1:130) {
+  writeLines(paste0(t_sec17, ",", rep(day1_act, 2)), file.path(td2, sprintf("z_%03d.csv", k)))
+}
+
+res_cache_1t <- nparACT_base_loop(td2, SR = 1 / 60, threads = 1L)
+res_cache_4t <- nparACT_base_loop(td2, SR = 1 / 60, threads = 4L)
+assert_eq(res_cache_1t, res_cache_4t, "134-file cache + openat 1t vs 4t parity")
+stopifnot(all(res_cache_4t$L5_starttime == "00:00:17"))
+stopifnot(all(res_cache_4t$M10_starttime == "10:00:17"))
+
+# Verify each tricky filename row matches its exact scaled L5 (2 * idx)
+for (idx in seq_along(tricky_names)) {
+  row_i <- res_cache_4t[res_cache_4t$file == tricky_names[idx], ]
+  assert_eq(row_i$L5, 2.0 * idx, paste("exact file-to-row match for", tricky_names[idx]))
+}
+
+# Verify thread-local grand-average plot accumulator determinism (1 thread vs 4 threads)
+ga_1t <- .Call(nparACT:::C_nparact_loop, td2, 1 / 60, 1.0, TRUE, FALSE, 0L, TRUE, FALSE, 1L, TRUE)
+ga_4t <- .Call(nparACT:::C_nparact_loop, td2, 1 / 60, 1.0, TRUE, FALSE, 0L, TRUE, FALSE, 4L, TRUE)
+assert_eq(ga_1t[[1]], res_cache_4t, "want_plot = TRUE df matches want_plot = FALSE")
+assert_eq(ga_1t[[2]], ga_4t[[2]], "per-worker GA hourly reduction 1t vs 4t")
+stopifnot(length(ga_4t[[2]]) == 24L, all(is.finite(ga_4t[[2]])))
+unlink(td2, recursive = TRUE)
 
 # 8. Error handling checks
 bad_na <- sleepstudy

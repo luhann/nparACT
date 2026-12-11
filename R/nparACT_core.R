@@ -128,7 +128,8 @@ nparact_loop_impl <- function(
     has_flex = FALSE,
     minutes = 0L,
     threads = getOption("nparACT.threads", 0L),
-    legacy_cran = FALSE) {
+    legacy_cran = FALSE,
+    filenames = TRUE) {
 
   if (!is.character(path) || length(path) != 1L || is.na(path)) {
     stop("'path' must be a single directory path string.", call. = FALSE)
@@ -163,7 +164,8 @@ nparact_loop_impl <- function(
     if (has_flex) as.integer(round(minutes)) else 0L,
     want_plot,
     isTRUE(legacy_cran),
-    n_threads
+    n_threads,
+    isTRUE(filenames)
   )
 
   if (!want_plot) {

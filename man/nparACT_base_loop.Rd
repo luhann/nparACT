@@ -12,7 +12,8 @@ nparACT_base_loop(
   fulldays = TRUE,
   quiet = FALSE,
   threads = getOption("nparACT.threads", 0L),
-  legacy_cran = FALSE
+  legacy_cran = FALSE,
+  filenames = TRUE
 )
 }
 \arguments{
@@ -40,10 +41,15 @@ available CPU cores.}
 \item{legacy_cran}{Logical; if \code{TRUE}, reproduces CRAN v0.8's off-by-one \code{NA}
 padding quirk that drops the final hour when data length is an exact
 multiple of 24 hours. Default is \code{FALSE}.}
+
+\item{filenames}{Logical; if \code{TRUE} (default), prepends a \code{file} column with
+each file's basename so rows are unambiguously labeled regardless of locale
+collation. Set to \code{FALSE} to omit the \code{file} column.}
 }
 \value{
-A \code{data.frame} with one row per file and columns \code{IS}, \code{IV}, \code{RA},
-\code{L5}, \code{L5_starttime}, \code{M10}, and \code{M10_starttime}.
+A \code{data.frame} with one row per file and columns (\code{file} when
+\code{filenames = TRUE}), \code{IS}, \code{IV}, \code{RA}, \code{L5}, \code{L5_starttime}, \code{M10}, and
+\code{M10_starttime}.
 }
 \description{
 Computes interdaily stability (IS), intradaily variability (IV), relative

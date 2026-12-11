@@ -741,9 +741,10 @@ static void scratch_free(WorkerScratch *ws) {
   free(ws->hrs_buf);
 }
 
-/* Read entire file into ws->file_buf */
-static int read_entire_file(const char *filepath, WorkerScratch *ws, size_t *out_size) {
+/* Read entire file into ws->file_buf (uses openat when dir_fd >= 0 on POSIX) */
+static int read_entire_file(int dir_fd, const char *filepath, WorkerScratch *ws, size_t *out_size) {
 #ifdef _WIN32
+  (void)dir_fd;
   FILE *fp = NULL;
   wchar_t wstack[1024];
   int wlen = MultiByteToWideChar(CP_UTF8, 0, filepath, -1, NULL, 0);
@@ -776,7 +777,7 @@ static int read_entire_file(const char *filepath, WorkerScratch *ws, size_t *out
   *out_size = sz;
   return NPAR_OK;
 #else
-  int fd = open(filepath, O_RDONLY);
+  int fd = (dir_fd >= 0) ? openat(dir_fd, filepath, O_RDONLY) : open(filepath, O_RDONLY);
   if (fd < 0) return NPAR_ERR_IO;
   struct stat st;
   if (fstat(fd, &st) != 0) {
@@ -814,6 +815,7 @@ static int read_entire_file(const char *filepath, WorkerScratch *ws, size_t *out
 
 /* Parse an actigraphy text/CSV file and run core computation */
 static int process_single_file(
+    int dir_fd,
     const char *filepath,
     double SR,
     double cutoff,
@@ -826,7 +828,7 @@ static int process_single_file(
     NparResult *res) {
 
   size_t fsize = 0;
-  int rc = read_entire_file(filepath, ws, &fsize);
+  int rc = read_entire_file(dir_fd, filepath, ws, &fsize);
   if (rc != NPAR_OK) return rc;
 
   const char *p = ws->file_buf;
@@ -918,6 +920,7 @@ static int process_single_file(
 typedef struct {
   const char *dir_path;
   size_t dir_len;
+  int dir_fd;
   const char **file_names;
   size_t n_files;
   double SR;
@@ -926,12 +929,12 @@ typedef struct {
   int has_flex;
   int flex_minutes;
   int legacy_cran;
+  int want_plot;
   NparResult *results;
-  double *hravg_results;
 #ifdef _WIN32
-   volatile LONG next_idx;
-   volatile LONG abort_code;
-   volatile LONG abort_file_idx;
+  volatile LONG next_idx;
+  volatile LONG abort_code;
+  volatile LONG abort_file_idx;
 #else
   size_t next_idx;
   int abort_code;
@@ -939,7 +942,15 @@ typedef struct {
 #endif
 } BatchJob;
 
-static void run_worker_loop(BatchJob *job) {
+/* Per-worker thread context (avoids shared plot buffers & false sharing) */
+typedef struct {
+  BatchJob *job;
+  double ga_sum[24];
+  size_t ga_cnt[24];
+} WorkerSlot;
+
+static void run_worker_loop(WorkerSlot *slot) {
+  BatchJob *job = slot->job;
   WorkerScratch ws;
   scratch_init(&ws);
 
@@ -964,10 +975,10 @@ static void run_worker_loop(BatchJob *job) {
 
     for (size_t i = start; i < end; ++i) {
       const char *fname = job->file_names[i];
-      size_t flen = strlen(fname);
-      const char *fullpath = fname;
+      const char *open_target = fname;
 
-      if (job->dir_len > 0) {
+      if (job->dir_fd < 0 && job->dir_len > 0) {
+        size_t flen = strlen(fname);
         size_t need = job->dir_len + 1 + flen + 1;
         char *dst = path_stack;
         if (need > sizeof(path_stack)) {
@@ -992,20 +1003,25 @@ static void run_worker_loop(BatchJob *job) {
         memcpy(dst, job->dir_path, job->dir_len);
         dst[job->dir_len] = '/';
         memcpy(dst + job->dir_len + 1, fname, flen + 1);
-        fullpath = dst;
+        open_target = dst;
       }
 
       NparResult local_res;
       double local_hravg[24];
       int rc = process_single_file(
-          fullpath, job->SR, job->cutoff, job->fulldays,
+          job->dir_fd, open_target, job->SR, job->cutoff, job->fulldays,
           job->has_flex, job->flex_minutes, job->legacy_cran,
-          job->hravg_results ? local_hravg : NULL, &ws, &local_res);
+          job->want_plot ? local_hravg : NULL, &ws, &local_res);
 
       if (rc == NPAR_OK) {
         job->results[i] = local_res;
-        if (job->hravg_results) {
-          memcpy(&job->hravg_results[i * 24], local_hravg, 24 * sizeof(double));
+        if (job->want_plot) {
+          for (int h = 0; h < 24; ++h) {
+            if (!ISNAN(local_hravg[h])) {
+              slot->ga_sum[h] += local_hravg[h];
+              slot->ga_cnt[h]++;
+            }
+          }
         }
       } else {
 #ifdef _WIN32
@@ -1028,12 +1044,12 @@ done:
 
 #ifdef _WIN32
 static unsigned __stdcall win_worker_entry(void *arg) {
-  run_worker_loop((BatchJob *)arg);
+  run_worker_loop((WorkerSlot *)arg);
   return 0;
 }
 #else
 static void *posix_worker_entry(void *arg) {
-  run_worker_loop((BatchJob *)arg);
+  run_worker_loop((WorkerSlot *)arg);
   return NULL;
 }
 #endif
@@ -1076,10 +1092,45 @@ static void raise_npar_error(int err_code, const char *ctx_file) {
   }
 }
 
+/* Return an interned "HH:MM:SS" CHARSXP, lazily cached across all 86,400 seconds of the day */
+static inline SEXP get_hms_charsxp(int sec, SEXP cache_vec) {
+  char buf[9];
+  sec %= 86400;
+  if (sec < 0) sec += 86400;
+  if (cache_vec == R_NilValue) {
+    format_hms(sec, buf);
+    return Rf_mkCharLen(buf, 8);
+  }
+  SEXP ch = STRING_ELT(cache_vec, sec);
+  if (ch == R_BlankString) {
+    format_hms(sec, buf);
+    ch = Rf_mkCharLen(buf, 8);
+    SET_STRING_ELT(cache_vec, sec, ch);
+  }
+  return ch;
+}
+
 /* Helper to build R result data.frame without R-level data.frame() overhead */
-static SEXP build_result_df(const NparResult *results, size_t n, int has_flex) {
-  int ncols = has_flex ? 9 : 7;
+static SEXP build_result_df(
+    const NparResult *results,
+    const char *const *file_names,
+    size_t n,
+    int has_flex) {
+
+  int has_files = (file_names != NULL);
+  int off = has_files ? 1 : 0;
+  int ncols = off + (has_flex ? 9 : 7);
   SEXP df = PROTECT(Rf_allocVector(VECSXP, ncols));
+  int n_prot = 1;
+
+  SEXP c_file = R_NilValue;
+  if (has_files) {
+    c_file = PROTECT(Rf_allocVector(STRSXP, (R_xlen_t)n));
+    n_prot++;
+    for (size_t i = 0; i < n; ++i) {
+      SET_STRING_ELT(c_file, (R_xlen_t)i, Rf_mkCharCE(file_names[i], CE_UTF8));
+    }
+  }
 
   SEXP c_IS = PROTECT(Rf_allocVector(REALSXP, (R_xlen_t)n));
   SEXP c_IV = PROTECT(Rf_allocVector(REALSXP, (R_xlen_t)n));
@@ -1088,6 +1139,7 @@ static SEXP build_result_df(const NparResult *results, size_t n, int has_flex) {
   SEXP c_L5s = PROTECT(Rf_allocVector(STRSXP, (R_xlen_t)n));
   SEXP c_M10 = PROTECT(Rf_allocVector(REALSXP, (R_xlen_t)n));
   SEXP c_M10s = PROTECT(Rf_allocVector(STRSXP, (R_xlen_t)n));
+  n_prot += 7;
 
   double *p_IS = REAL(c_IS);
   double *p_IV = REAL(c_IV);
@@ -1098,7 +1150,6 @@ static SEXP build_result_df(const NparResult *results, size_t n, int has_flex) {
   SEXP c_Lf = R_NilValue;
   SEXP c_Lfs = R_NilValue;
   double *p_Lf = NULL;
-  int n_prot = 8;
 
   if (has_flex) {
     c_Lf = PROTECT(Rf_allocVector(REALSXP, (R_xlen_t)n));
@@ -1107,18 +1158,12 @@ static SEXP build_result_df(const NparResult *results, size_t n, int has_flex) {
     n_prot += 2;
   }
 
-  /* Pre-intern all 1,440 possible minute-aligned HH:MM:00 strings if n is large?
-     Even better: lazy cache of 86,400 CHARSXPs or 1,440 minute CHARSXPs so 570,000 rows
-     call Rf_mkCharLen at most 1,440 times instead of 1,710,000 times! */
-  SEXP *min_cache = NULL;
   SEXP cache_vec = R_NilValue;
-  if (n >= 64) {
-    cache_vec = PROTECT(Rf_allocVector(STRSXP, 1440));
+  if (n >= 128) {
+    cache_vec = PROTECT(Rf_allocVector(STRSXP, 86400));
     n_prot++;
-    min_cache = &cache_vec;
   }
 
-  char hms_buf[9];
   for (size_t i = 0; i < n; ++i) {
     const NparResult *r = &results[i];
     p_IS[i] = r->IS;
@@ -1126,80 +1171,40 @@ static SEXP build_result_df(const NparResult *results, size_t n, int has_flex) {
     p_RA[i] = r->RA;
     p_L5[i] = r->L5;
     p_M10[i] = r->M10;
-
-    int s5 = r->L5_sec;
-    if (min_cache && (s5 % 60 == 0)) {
-      int m5 = s5 / 60;
-      SEXP ch = STRING_ELT(cache_vec, m5);
-      if (ch == R_BlankString || CHAR(ch)[0] == '\0') {
-        format_hms(s5, hms_buf);
-        ch = Rf_mkCharLen(hms_buf, 8);
-        SET_STRING_ELT(cache_vec, m5, ch);
-      }
-      SET_STRING_ELT(c_L5s, (R_xlen_t)i, ch);
-    } else {
-      format_hms(s5, hms_buf);
-      SET_STRING_ELT(c_L5s, (R_xlen_t)i, Rf_mkCharLen(hms_buf, 8));
-    }
-
-    int s10 = r->M10_sec;
-    if (min_cache && (s10 % 60 == 0)) {
-      int m10 = s10 / 60;
-      SEXP ch = STRING_ELT(cache_vec, m10);
-      if (ch == R_BlankString || CHAR(ch)[0] == '\0') {
-        format_hms(s10, hms_buf);
-        ch = Rf_mkCharLen(hms_buf, 8);
-        SET_STRING_ELT(cache_vec, m10, ch);
-      }
-      SET_STRING_ELT(c_M10s, (R_xlen_t)i, ch);
-    } else {
-      format_hms(s10, hms_buf);
-      SET_STRING_ELT(c_M10s, (R_xlen_t)i, Rf_mkCharLen(hms_buf, 8));
-    }
-
+    SET_STRING_ELT(c_L5s, (R_xlen_t)i, get_hms_charsxp(r->L5_sec, cache_vec));
+    SET_STRING_ELT(c_M10s, (R_xlen_t)i, get_hms_charsxp(r->M10_sec, cache_vec));
     if (has_flex) {
       p_Lf[i] = r->Lflex;
-      int sf = r->Lflex_sec;
-      if (min_cache && (sf % 60 == 0)) {
-        int mf = sf / 60;
-        SEXP ch = STRING_ELT(cache_vec, mf);
-        if (ch == R_BlankString || CHAR(ch)[0] == '\0') {
-          format_hms(sf, hms_buf);
-          ch = Rf_mkCharLen(hms_buf, 8);
-          SET_STRING_ELT(cache_vec, mf, ch);
-        }
-        SET_STRING_ELT(c_Lfs, (R_xlen_t)i, ch);
-      } else {
-        format_hms(sf, hms_buf);
-        SET_STRING_ELT(c_Lfs, (R_xlen_t)i, Rf_mkCharLen(hms_buf, 8));
-      }
+      SET_STRING_ELT(c_Lfs, (R_xlen_t)i, get_hms_charsxp(r->Lflex_sec, cache_vec));
     }
   }
 
-  SET_VECTOR_ELT(df, 0, c_IS);
-  SET_VECTOR_ELT(df, 1, c_IV);
-  SET_VECTOR_ELT(df, 2, c_RA);
-  SET_VECTOR_ELT(df, 3, c_L5);
-  SET_VECTOR_ELT(df, 4, c_L5s);
-  SET_VECTOR_ELT(df, 5, c_M10);
-  SET_VECTOR_ELT(df, 6, c_M10s);
+  if (has_files) SET_VECTOR_ELT(df, 0, c_file);
+  SET_VECTOR_ELT(df, off + 0, c_IS);
+  SET_VECTOR_ELT(df, off + 1, c_IV);
+  SET_VECTOR_ELT(df, off + 2, c_RA);
+  SET_VECTOR_ELT(df, off + 3, c_L5);
+  SET_VECTOR_ELT(df, off + 4, c_L5s);
+  SET_VECTOR_ELT(df, off + 5, c_M10);
+  SET_VECTOR_ELT(df, off + 6, c_M10s);
   if (has_flex) {
-    SET_VECTOR_ELT(df, 7, c_Lf);
-    SET_VECTOR_ELT(df, 8, c_Lfs);
+    SET_VECTOR_ELT(df, off + 7, c_Lf);
+    SET_VECTOR_ELT(df, off + 8, c_Lfs);
   }
 
   SEXP names = PROTECT(Rf_allocVector(STRSXP, ncols));
   n_prot++;
-  SET_STRING_ELT(names, 0, Rf_mkChar("IS"));
-  SET_STRING_ELT(names, 1, Rf_mkChar("IV"));
-  SET_STRING_ELT(names, 2, Rf_mkChar("RA"));
-  SET_STRING_ELT(names, 3, Rf_mkChar("L5"));
-  SET_STRING_ELT(names, 4, Rf_mkChar("L5_starttime"));
-  SET_STRING_ELT(names, 5, Rf_mkChar("M10"));
-  SET_STRING_ELT(names, 6, Rf_mkChar("M10_starttime"));
+  if (has_files) SET_STRING_ELT(names, 0, Rf_mkChar("file"));
+  SET_STRING_ELT(names, off + 0, Rf_mkChar("IS"));
+  SET_STRING_ELT(names, off + 1, Rf_mkChar("IV"));
+  SET_STRING_ELT(names, off + 2, Rf_mkChar("RA"));
+  SET_STRING_ELT(names, off + 3, Rf_mkChar("L5"));
+  SET_STRING_ELT(names, off + 4, Rf_mkChar("L5_starttime"));
+  SET_STRING_ELT(names, off + 5, Rf_mkChar("M10"));
+  SET_STRING_ELT(names, off + 6, Rf_mkChar("M10_starttime"));
   if (has_flex) {
-    SET_STRING_ELT(names, 7, Rf_mkChar("Lflex"));
-    SET_STRING_ELT(names, 8, Rf_mkChar("Lflex_starttime"));
+    SET_STRING_ELT(names, off + 7, Rf_mkChar("Lflex"));
+    SET_STRING_ELT(names, off + 8, Rf_mkChar("Lflex_starttime"));
   }
   Rf_setAttrib(df, R_NamesSymbol, names);
 
@@ -1306,11 +1311,11 @@ SEXP C_nparact_single(
   }
 
   if (!want_plot) {
-    return build_result_df(&res, 1, has_flex);
+    return build_result_df(&res, NULL, 1, has_flex);
   }
 
   SEXP out_list = PROTECT(Rf_allocVector(VECSXP, 4));
-  SET_VECTOR_ELT(out_list, 0, build_result_df(&res, 1, has_flex));
+  SET_VECTOR_ELT(out_list, 0, build_result_df(&res, NULL, 1, has_flex));
 
   SEXP r_hrs = PROTECT(Rf_allocMatrix(REALSXP, (int)n_hrs_out, 1));
   memcpy(REAL(r_hrs), hrs_out, n_hrs_out * sizeof(double));
@@ -1453,6 +1458,7 @@ static int scan_directory(
     return NPAR_OK;
   }
 
+  int dfd = dirfd(dp);
   struct dirent *de;
   while ((de = readdir(dp)) != NULL) {
     const char *name = de->d_name;
@@ -1466,24 +1472,10 @@ static int scan_directory(
     } else if (de->d_type != DT_REG)
 #endif
     {
-      size_t pneed = dir_len + 1 + nlen + 1;
-      char pstack[4096];
-      char *pbuf = (pneed <= sizeof(pstack)) ? pstack : (char *)malloc(pneed);
-      if (!pbuf) {
-        closedir(dp);
-        free(offsets);
-        free(arena);
-        free(dir_clean);
-        return NPAR_ERR_OOM;
-      }
-      memcpy(pbuf, dir_clean, dir_len);
-      pbuf[dir_len] = '/';
-      memcpy(pbuf + dir_len + 1, name, nlen + 1);
       struct stat st;
-      if (stat(pbuf, &st) != 0 || !S_ISREG(st.st_mode)) {
+      if (fstatat(dfd, name, &st, 0) != 0 || !S_ISREG(st.st_mode)) {
         skip = 1;
       }
-      if (pbuf != pstack) free(pbuf);
     }
     if (skip) continue;
 
@@ -1537,7 +1529,8 @@ SEXP C_nparact_loop(
     SEXP minutes_sexp,
     SEXP want_plot_sexp,
     SEXP legacy_cran_sexp,
-    SEXP threads_sexp) {
+    SEXP threads_sexp,
+    SEXP filenames_sexp) {
 
   if (TYPEOF(dir_sexp) != STRSXP || XLENGTH(dir_sexp) != 1 || STRING_ELT(dir_sexp, 0) == NA_STRING) {
     Rf_error("'path' must be a single directory path string.");
@@ -1562,6 +1555,7 @@ SEXP C_nparact_loop(
 
   int want_plot = Rf_asLogical(want_plot_sexp);
   int has_flex = Rf_asLogical(has_flex_sexp);
+  int include_filenames = Rf_asLogical(filenames_sexp);
   int req_threads = Rf_asInteger(threads_sexp);
   int n_threads = detect_num_threads(req_threads, n_files);
 
@@ -1572,20 +1566,35 @@ SEXP C_nparact_loop(
     Rf_error("Out of memory allocating result buffer.");
   }
 
-  double *hravg_results = NULL;
-  if (want_plot) {
-    hravg_results = (double *)malloc(n_files * 24 * sizeof(double));
-    if (!hravg_results) {
-      free(results);
-      free(file_names);
-      free(name_arena);
-      Rf_error("Out of memory allocating hourly plot buffer.");
+  WorkerSlot *slots = (WorkerSlot *)calloc((size_t)n_threads, sizeof(WorkerSlot));
+  if (!slots) {
+    free(results);
+    free(file_names);
+    free(name_arena);
+    Rf_error("Out of memory allocating worker slots.");
+  }
+
+  int dir_fd = -1;
+#ifndef _WIN32
+  {
+    char *dir_clean = (char *)malloc(dir_len + 1);
+    if (dir_clean) {
+      memcpy(dir_clean, dir_path, dir_len);
+      dir_clean[dir_len] = '\0';
+#ifdef O_DIRECTORY
+      dir_fd = open(dir_clean, O_RDONLY | O_DIRECTORY);
+#else
+      dir_fd = open(dir_clean, O_RDONLY);
+#endif
+      free(dir_clean);
     }
   }
+#endif
 
   BatchJob job;
   job.dir_path = dir_path;
   job.dir_len = dir_len;
+  job.dir_fd = dir_fd;
   job.file_names = file_names;
   job.n_files = n_files;
   job.SR = Rf_asReal(sr_sexp);
@@ -1594,25 +1603,29 @@ SEXP C_nparact_loop(
   job.has_flex = has_flex;
   job.flex_minutes = Rf_asInteger(minutes_sexp);
   job.legacy_cran = Rf_asLogical(legacy_cran_sexp);
+  job.want_plot = want_plot;
   job.results = results;
-  job.hravg_results = hravg_results;
   job.next_idx = 0;
   job.abort_code = 0;
   job.abort_file_idx = 0;
 
+  for (int t = 0; t < n_threads; ++t) {
+    slots[t].job = &job;
+  }
+
   if (n_threads <= 1) {
-    run_worker_loop(&job);
+    run_worker_loop(&slots[0]);
   } else {
 #ifdef _WIN32
     HANDLE *handles = (HANDLE *)malloc((size_t)(n_threads - 1) * sizeof(HANDLE));
     int spawned = 0;
     if (handles) {
       for (int t = 0; t < n_threads - 1; ++t) {
-        uintptr_t h = _beginthreadex(NULL, 0, win_worker_entry, &job, 0, NULL);
+        uintptr_t h = _beginthreadex(NULL, 0, win_worker_entry, &slots[t + 1], 0, NULL);
         if (h != 0) handles[spawned++] = (HANDLE)h;
       }
     }
-    run_worker_loop(&job);
+    run_worker_loop(&slots[0]);
     for (int t = 0; t < spawned; ++t) {
       WaitForSingleObject(handles[t], INFINITE);
       CloseHandle(handles[t]);
@@ -1623,12 +1636,12 @@ SEXP C_nparact_loop(
     int spawned = 0;
     if (tids) {
       for (int t = 0; t < n_threads - 1; ++t) {
-        if (pthread_create(&tids[spawned], NULL, posix_worker_entry, &job) == 0) {
+        if (pthread_create(&tids[spawned], NULL, posix_worker_entry, &slots[t + 1]) == 0) {
           spawned++;
         }
       }
     }
-    run_worker_loop(&job);
+    run_worker_loop(&slots[0]);
     for (int t = 0; t < spawned; ++t) {
       pthread_join(tids[t], NULL);
     }
@@ -1636,50 +1649,54 @@ SEXP C_nparact_loop(
 #endif
   }
 
+#ifndef _WIN32
+  if (dir_fd >= 0) close(dir_fd);
+#endif
+
   int err = (int)job.abort_code;
   size_t err_idx = (size_t)job.abort_file_idx;
   const char *err_file = (err != 0 && err_idx < n_files) ? file_names[err_idx] : NULL;
 
-  /* Copy error filename before freeing file_names and name_arena */
-  char err_file_buf[1024];
-  if (err_file) {
-    strncpy(err_file_buf, err_file, sizeof(err_file_buf) - 1);
-    err_file_buf[sizeof(err_file_buf) - 1] = '\0';
-  }
-  free(file_names);
-  free(name_arena);
-
   if (err != NPAR_OK) {
-    free(hravg_results);
+    char err_file_buf[1024];
+    if (err_file) {
+      strncpy(err_file_buf, err_file, sizeof(err_file_buf) - 1);
+      err_file_buf[sizeof(err_file_buf) - 1] = '\0';
+    }
+    free(slots);
     free(results);
+    free(file_names);
+    free(name_arena);
     raise_npar_error(err, err_file ? err_file_buf : NULL);
   }
 
+  const char *const *names_for_df = include_filenames ? file_names : NULL;
+
   if (!want_plot) {
-    SEXP df = build_result_df(results, n_files, has_flex);
+    SEXP df = build_result_df(results, names_for_df, n_files, has_flex);
+    free(slots);
     free(results);
+    free(file_names);
+    free(name_arena);
     return df;
   }
 
-  /* When plot = TRUE, compute the 24 grand-average hourly column means right here in C!
-     Avoids allocating an n_files x 24 matrix (e.g. 110 MB for 570k files) in R! */
+  /* Reduce per-worker 24-hour grand-average accumulators (zero O(n_files) plot buffer!) */
   double ga_sum[24] = {0.0};
   size_t ga_cnt[24] = {0};
-  for (size_t i = 0; i < n_files; ++i) {
-    const double *hr = &hravg_results[i * 24];
+  for (int t = 0; t < n_threads; ++t) {
     for (int h = 0; h < 24; ++h) {
-      double v = hr[h];
-      if (!ISNAN(v)) {
-        ga_sum[h] += v;
-        ga_cnt[h]++;
-      }
+      ga_sum[h] += slots[t].ga_sum[h];
+      ga_cnt[h] += slots[t].ga_cnt[h];
     }
   }
-  free(hravg_results);
+  free(slots);
 
   SEXP out_list = PROTECT(Rf_allocVector(VECSXP, 2));
-  SET_VECTOR_ELT(out_list, 0, build_result_df(results, n_files, has_flex));
+  SET_VECTOR_ELT(out_list, 0, build_result_df(results, names_for_df, n_files, has_flex));
   free(results);
+  free(file_names);
+  free(name_arena);
 
   SEXP r_ga = PROTECT(Rf_allocMatrix(REALSXP, 1, 24));
   double *p_ga = REAL(r_ga);
@@ -1695,7 +1712,7 @@ SEXP C_nparact_loop(
 static const R_CallMethodDef CallEntries[] = {
   {"C_nparact_parse_t0", (DL_FUNC)&C_nparact_parse_t0, 1},
   {"C_nparact_single",   (DL_FUNC)&C_nparact_single,   9},
-  {"C_nparact_loop",     (DL_FUNC)&C_nparact_loop,     9},
+  {"C_nparact_loop",     (DL_FUNC)&C_nparact_loop,     10},
   {NULL, NULL, 0}
 };
 
